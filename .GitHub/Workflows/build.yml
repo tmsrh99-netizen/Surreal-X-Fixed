@@ -1,0 +1,98 @@
+name: Build fixed Surreal X
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # Has Visual Studio 2022, the UWP tools and Windows SDK 10.0.26100.
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Keep Linux line endings so the build script runs
+        run: git config --global core.autocrlf false
+
+      - name: Get Surreal X 1.0
+        uses: actions/checkout@v6
+        with:
+          repository: Rockso85/Surreal-X
+          ref: c9cdad42ebf7f245dabb7ef7c644be000bb1f870
+
+      - name: Remove the stray return
+        shell: bash
+        run: |
+          f=src/SurrealEngine/SurrealEngine/RenderDevice/D3D11/D3D11RenderDevice.cpp
+          sed -i '/falls through to the plain polygon below/,/auto pts = info.facet->Vertices;/{/^[[:space:]]*return;/d}' "$f"
+          git diff
+          # Stop here unless exactly one line was removed.
+          test "$(git diff --numstat | awk '{print $2}')" = "1"
+
+      - name: Point the build script at this machine's compiler
+        shell: bash
+        run: |
+          base="/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC"
+          ver=$(ls "$base" | grep '^14\.44\.' | sort -V | tail -1 || true)
+          if [ ! -f "$base/$ver/lib/x64/store/msvcrt.lib" ]; then
+            echo "MSVC 14.44 UWP libraries not found. Installed versions:"
+            ls "$base"
+            exit 1
+          fi
+          sed -i "s|^VC_VER=.*|VC_VER=\"$ver\"|; s|^VC=.*|VC=\"$base/\$VC_VER\"|" uwp/build-engine-uwp.sh
+
+      - name: Compile
+        shell: bash
+        run: |
+          bash uwp/build-engine-uwp.sh
+          test -f uwp/out/SurrealUWP.exe
+
+      - name: Package and sign
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64"
+
+          # Reuse the icons, manifest and resource file from the official release.
+          Invoke-WebRequest -UseBasicParsing -OutFile release.msix `
+            -Uri https://github.com/Rockso85/Surreal-X/releases/download/v1.0.0/SurrealX-1.0.msix
+          $expected = "19e42157a4d679f3586a4942c4c5b01ddeb506a124f814c6d55af15ab460efb9"
+          if ((Get-FileHash release.msix -Algorithm SHA256).Hash -ne $expected) { throw "release checksum mismatch" }
+
+          & "$sdk\makeappx.exe" unpack /p release.msix /d layout /o
+          if ($LASTEXITCODE -ne 0) { throw "unpack failed" }
+          foreach ($old in "layout\AppxSignature.p7x", "layout\AppxBlockMap.xml", "layout\[Content_Types].xml", "layout\AppxMetadata") {
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+          }
+          Copy-Item uwp\out\SurrealUWP.exe layout\SurrealUWP.exe -Force
+
+          # Higher version number so it can install over 1.0.
+          $m = "layout\AppxManifest.xml"
+          (Get-Content $m -Raw) -replace 'Version="1\.0\.0\.0"', 'Version="1.0.1.0"' | Set-Content $m -Encoding UTF8
+
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=SurrealUWPDev" `
+            -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+
+          New-Item -ItemType Directory -Force -Path dist-fixed | Out-Null
+          Export-Certificate -Cert $cert -FilePath dist-fixed\SurrealUWPDev.cer | Out-Null
+
+          & "$sdk\makeappx.exe" pack /d layout /p dist-fixed\SurrealX-fixed.msix /o
+          if ($LASTEXITCODE -ne 0) { throw "pack failed" }
+          & "$sdk\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint dist-fixed\SurrealX-fixed.msix
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+
+      - name: Save the package
+        uses: actions/upload-artifact@v6
+        with:
+          name: SurrealX-fixed
+          path: dist-fixed/
+
+      - name: Save compiler logs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs
+          path: |
+            uwp/out-engine/**/*.log
+            uwp/out-engine/results.txt
